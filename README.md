@@ -1,6 +1,16 @@
-# Talk to this Poster
+# Talk to Poster (TtP)
 
-Point your phone at any NeurIPS poster. It explains itself out loud, answers your questions in your language, and shows where on the poster each answer comes from.
+**Talk to Poster (TtP)** is the future of poster reading at conferences. Point your phone at a poster, capture it, and use our AI voice guide, running fully on Runpod, to hear a quick explanation of the poster and ask it questions out loud, like talking to the authors themselves.
+
+You could also use a pair of Meta Ray-Ban glasses to just look at a poster and have a hands-free conversation with it for more convenience. Would be cool to test this out if I win the hackathon, wink wink :))
+
+It uses:
+
+* Qwen2.5-VL-7B-Instruct for reading the poster and answering questions about it
+* Kokoro-82M for turning answers into natural-sounding speech
+* Whisper large-v3-turbo for transcribing spoken questions
+* All models are running on a single Runpod GPU pod, so the phone only sends a photo and a voice clip and plays back the answer
+* A basic interface is built using Gradio for interaction. With more time, the UI and UX can be improved with a smoother mobile app, live streaming voice and direct support for smart glasses.
 
 ![How Talk to this Poster works](docs/architecture.svg)
 
@@ -39,7 +49,8 @@ Point your phone at any NeurIPS poster. It explains itself out loud, answers you
 | Listens | Whisper large-v3-turbo | Radford et al., *Robust Speech Recognition via Large-Scale Weak Supervision*, ICML 2023. [arXiv:2212.04356](https://arxiv.org/abs/2212.04356) |
 | Speaks | Kokoro-82M | Built on StyleTTS 2: Li et al., **NeurIPS 2023**. [arXiv:2306.07691](https://arxiv.org/abs/2306.07691) |
 
-### Visual citations (grounded answers)
+<details>
+<summary><b>🔍 Visual citations (grounded answers)</b></summary>
 
 - A spoken answer can be made up, and the listener has nothing to check it against.
 - So after each answer, Qwen2.5-VL is asked to **locate** the poster region that supports it.
@@ -47,12 +58,17 @@ Point your phone at any NeurIPS poster. It explains itself out loud, answers you
 - The app spotlights that region. If no region fits, it says so instead of inventing one.
 - Photos are resized to whole 28-pixel patches, so the boxes line up exactly with the image.
 
-### Multilingual speech-to-speech
+</details>
+
+<details>
+<summary><b>🌍 Multilingual speech-to-speech</b></summary>
 
 - Posters are in English; NeurIPS visitors are not all English speakers.
 - Whisper transcribes the question in the visitor's language.
 - Qwen reads the English poster and answers in that language.
 - Kokoro speaks the answer with a native voice for that language.
+
+</details>
 
 ## How it uses Runpod
 
@@ -73,7 +89,8 @@ phone ── HTTPS ──▶ Runpod proxy (https://<pod>-7860.proxy.runpod.net)
 - All GPU work goes through one queue, so several visitors at once never run out of memory.
 - Measured on an L40S: Whisper 0.4 s, Qwen 2–4 s, Kokoro 0.2 s, grounding about 1.5 s.
 
-### Runpod Live monitoring
+<details>
+<summary><b>📡 Runpod Live monitoring</b></summary>
 
 A second tab, built for the booth screen (`/?view=live`):
 
@@ -83,6 +100,8 @@ A second tab, built for the booth screen (`/?view=live`):
 - **Usage:** visitors, posters explained, questions by voice or typed, languages used, and the citation hit rate.
 - **Latency** for every model, per request.
 - **Where it runs:** GPU, pod ID and data centre, plus Serverless worker health when an endpoint is in use.
+
+</details>
 
 ## Quick start
 
@@ -110,6 +129,9 @@ tail -f app.log
 
 4. Open `https://<POD_ID>-7860.proxy.runpod.net`.
 
+<details>
+<summary><b>🛠️ Scripts</b></summary>
+
 | Script | What it does |
 |---|---|
 | `scripts/setup.sh` | ffmpeg, espeak-ng, Python packages |
@@ -117,7 +139,10 @@ tail -f app.log
 | `scripts/start.sh` / `stop.sh` | start or stop the app in the background |
 | `scripts/bootstrap.sh` | all of the above |
 
-### Optional: Serverless vision endpoint
+</details>
+
+<details>
+<summary><b>☁️ Optional: Serverless vision endpoint</b></summary>
 
 ```bash
 python runpod_utils.py serverless                 # vLLM endpoint for Qwen2.5-VL
@@ -127,6 +152,8 @@ bash scripts/start.sh
 
 - The vision model then runs on Serverless.
 - If a call fails or takes longer than 30 s, it falls back to the pod GPU.
+
+</details>
 
 ## Configuration
 
