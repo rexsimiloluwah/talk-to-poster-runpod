@@ -8,3 +8,4 @@ httpx
 pillow
 numpy
 pyyaml
+qrcode                 # QR code on the Runpod Live tab (optional)

@@ -12,12 +12,17 @@ Three open models run on one Runpod GPU (all settings live in config.yaml):
 - Whisper large-v3-turbo turns spoken questions into text.
 - Kokoro-82M reads every answer aloud.
 
+A second tab, "📡 Runpod Live", shows the GPU, the visitors and the cost
+per answer as they happen; open /?view=live fullscreen on the booth screen.
+
 Environment variables:
-    MOCK=1           Run the interface with fake models (no GPU needed).
+    MOCK=1           Run the interface with fake models and a simulated GPU.
     VLM_ENDPOINT_ID  Optional Runpod Serverless vLLM endpoint for the vision
                      model. The copy on the pod stays as a fallback.
-    RUNPOD_API_KEY   API key for that endpoint. Never commit it.
+    RUNPOD_API_KEY   API key for that endpoint, and for looking up the pod's
+                     price. Runpod injects a pod-scoped one. Never commit it.
     PORT             Overrides the port in config.yaml.
+    PUBLIC_URL       Link for the Live tab's QR code when not on a Runpod pod.
 """
 
 import os
@@ -25,7 +30,7 @@ import re
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 # Keep model downloads on the persistent Runpod volume
 if os.path.isdir("/workspace"):
@@ -36,7 +41,9 @@ import numpy as np
 import yaml
 from PIL import Image, ImageDraw, ImageEnhance, ImageOps
 
+import dashboard
 import runpod_utils
+import telemetry
 
 CONFIG = yaml.safe_load((Path(__file__).parent / "config.yaml").read_text())
 APP = CONFIG["app"]
@@ -45,6 +52,8 @@ LISTEN = CONFIG["models"]["speech_to_text"]
 SPEAK = CONFIG["models"]["text_to_speech"]
 LANGUAGES = CONFIG["languages"]
 PROMPTS = CONFIG["prompts"]
+MONITORING = APP["monitoring"]
+FLAGS = {name: spec.get("flag", "") for name, spec in LANGUAGES.items()}
 
 MOCK = os.environ.get("MOCK") == "1"
 VLM_ENDPOINT_ID = os.environ.get("VLM_ENDPOINT_ID", "")
@@ -55,6 +64,9 @@ USE_SERVERLESS = bool(VLM_ENDPOINT_ID and RUNPOD_API_KEY)
 PATCH = 28
 TTS_RATE = 24000
 EVIDENCE_LABEL = "🔍 Where the poster says it"
+
+# Usage counters for the Runpod Live tab, shared by every request
+METRICS = telemetry.UsageMetrics(feed_size=MONITORING["feed_size"])
 
 
 def prepare_image(image: Image.Image) -> Image.Image:
@@ -164,7 +176,7 @@ def to_openai_messages(
 
 
 def clean_for_speech(text: str) -> str:
-    """Strip markdown and URLs so the voice does not read them out.
+    """Strip markdown, URLs and LaTeX so the voice does not read them out.
 
     Args:
         text: Raw model output.
@@ -173,6 +185,12 @@ def clean_for_speech(text: str) -> str:
         Plain text ready for text-to-speech.
     """
     text = re.sub(r"https?://\S+", "", text)
+
+    # Drop math the model wrote despite the prompt, e.g. \( O(d\sqrt{T}) \)
+    text = re.sub(r"\\\(.*?\\\)|\\\[.*?\\\]|\$\$.*?\$\$|\$[^$]*\$", "", text)
+    text = re.sub(r"\\[a-zA-Z]+|[{}\\]", "", text)
+    text = re.sub(r"\s+([,.;:])", r"\1", text)
+
     text = re.sub(r"[*_#`>|~]+", "", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -257,15 +275,20 @@ def to_playable_audio(chunks: list[np.ndarray]) -> tuple[int, np.ndarray]:
 
 @contextmanager
 def stopwatch(timings: dict, name: str) -> Iterator[None]:
-    """Time a block and record the seconds under a name.
+    """Time a model step for the readout and the Runpod Live tab.
+
+    The GPU counts as busy while the block runs.
 
     Args:
         timings: Dict to record into.
         name: Step name shown in the latency readout.
     """
     start = time.perf_counter()
-    yield
-    timings[name] = time.perf_counter() - start
+    with METRICS.busy():
+        yield
+    seconds = time.perf_counter() - start
+    timings[name] = seconds
+    METRICS.record_step(name, seconds)
 
 
 def format_timings(timings: dict) -> str:
@@ -341,6 +364,33 @@ class PosterModels:
         system: str | None,
         max_tokens: int,
     ) -> str:
+        """Run the vision model and count its tokens for the Live tab.
+
+        Args:
+            image: Prepared poster image.
+            turns: Conversation from build_turns.
+            system: System prompt, or None for the model's default.
+            max_tokens: Longest reply to generate, in tokens.
+
+        Returns:
+            The model's reply text.
+        """
+        start = time.perf_counter()
+        text, tokens = self.generate(image, turns, system, max_tokens)
+        METRICS.record_generation(
+            tokens,
+            time.perf_counter() - start,
+            self.last_backend,
+        )
+        return text
+
+    def generate(
+        self,
+        image: Image.Image,
+        turns: list[dict],
+        system: str | None,
+        max_tokens: int,
+    ) -> tuple[str, int]:
         """Run the vision model on the poster and a conversation.
 
         Uses the Runpod Serverless endpoint when one is configured, and
@@ -353,11 +403,11 @@ class PosterModels:
             max_tokens: Longest reply to generate, in tokens.
 
         Returns:
-            The model's reply text.
+            The model's reply text and the number of tokens generated.
         """
         if USE_SERVERLESS:
             try:
-                text = runpod_utils.serverless_chat(
+                text, tokens = runpod_utils.serverless_chat(
                     VLM_ENDPOINT_ID,
                     RUNPOD_API_KEY,
                     VISION["id"],
@@ -366,7 +416,7 @@ class PosterModels:
                     timeout=APP["serverless_timeout"],
                 )
                 self.last_backend = "Runpod Serverless"
-                return text
+                return text, tokens
             except Exception as error:
                 print(f"Serverless call failed, using the pod GPU: {error}")
         self.last_backend = "pod GPU"
@@ -378,7 +428,7 @@ class PosterModels:
         turns: list[dict],
         system: str | None,
         max_tokens: int,
-    ) -> str:
+    ) -> tuple[str, int]:
         """Run Qwen2.5-VL on this pod's GPU.
 
         Args:
@@ -388,7 +438,7 @@ class PosterModels:
             max_tokens: Longest reply to generate, in tokens.
 
         Returns:
-            The model's reply text.
+            The model's reply text and the number of tokens generated.
         """
         import torch
 
@@ -411,10 +461,11 @@ class PosterModels:
                 do_sample=False,
             )
         new_tokens = output[:, inputs.input_ids.shape[1]:]
-        return self.processor.batch_decode(
+        text = self.processor.batch_decode(
             new_tokens,
             skip_special_tokens=True,
         )[0]
+        return text, int(new_tokens.shape[1])
 
     def reply(
         self,
@@ -514,8 +565,9 @@ class PosterModels:
 class MockModels(PosterModels):
     """Fake models so the whole interface runs on a laptop without a GPU.
 
-    Only the model calls are faked; prompts, grounding parsing and drawing
-    run for real.
+    Only the model calls are faked; prompts, grounding parsing, drawing and
+    the Runpod Live counters run for real. Each fake call sleeps briefly so
+    the latency readout and the simulated GPU chart have something to show.
     """
 
     def __init__(self) -> None:
@@ -524,30 +576,33 @@ class MockModels(PosterModels):
         self.last_backend = "mock"
         self.languages = {name: None for name in LANGUAGES}
 
-    def ask(
+    def generate(
         self,
         image: Image.Image,
         turns: list[dict],
         system: str | None,
         max_tokens: int,
-    ) -> str:
+    ) -> tuple[str, int]:
         """Return a canned reply, or a canned box for grounding prompts.
 
         Args:
             image: Prepared poster image.
             turns: Conversation from build_turns.
             system: System prompt (unused).
-            max_tokens: Longest reply (unused).
+            max_tokens: Longest reply; half of it is the fake token count.
 
         Returns:
-            Fake model output.
+            Fake model output and a fake token count.
         """
+        tokens = max_tokens // 2
+        time.sleep(0.15 + tokens / 120)
         last = turns[-1]["content"]
         if "bbox_2d" in last:
             w, h = image.size
             box = [w // 4, h // 4, 3 * w // 4, h // 2]
-            return f'[{{"bbox_2d": {box}, "label": "Figure 2 (mock)"}}]'
-        return f"Mock reply to: {last[:60]}"
+            text = f'[{{"bbox_2d": {box}, "label": "Figure 2 (mock)"}}]'
+            return text, tokens
+        return f"Mock reply to: {last[:60]}", tokens
 
     def transcribe(self, audio_path: str, language: str) -> str:
         """Return a canned question.
@@ -559,6 +614,7 @@ class MockModels(PosterModels):
         Returns:
             A fake transcription.
         """
+        time.sleep(0.3)
         return "What is the main result?"
 
     def speak(self, text: str, language: str) -> tuple[int, np.ndarray]:
@@ -571,16 +627,34 @@ class MockModels(PosterModels):
         Returns:
             The sample rate and int16 waveform.
         """
+        time.sleep(0.25)
         t = np.linspace(0, 0.5, TTS_RATE // 2, endpoint=False)
         return to_playable_audio([0.2 * np.sin(2 * np.pi * 440 * t)])
 
 
-def explain_poster(photo: Image.Image | None, language: str) -> tuple:
+def session_of(request: gr.Request | None) -> str | None:
+    """Get the visitor's Gradio session, which counts unique visitors.
+
+    Args:
+        request: Request Gradio passes to the handler, if any.
+
+    Returns:
+        The session hash, or None for direct calls.
+    """
+    return getattr(request, "session_hash", None)
+
+
+def explain_poster(
+    photo: Image.Image | None,
+    language: str,
+    request: gr.Request | None = None,
+) -> tuple:
     """Read a freshly snapped poster aloud and start a new conversation.
 
     Args:
         photo: Photo from the camera or upload, or None when cleared.
         language: Visitor's language.
+        request: Gradio request, for counting visitors.
 
     Returns:
         The prepared image, the new chat for state and display, the spoken
@@ -596,6 +670,17 @@ def explain_poster(photo: Image.Image | None, language: str) -> tuple:
     with stopwatch(timings, "Kokoro"):
         audio = MODELS.speak(summary, language)
 
+    # Count it for the Runpod Live tab
+    session = session_of(request)
+    METRICS.record_answer(
+        session,
+        language,
+        "poster",
+        summary,
+        sum(timings.values()),
+    )
+    METRICS.record_trace(session, "poster", timings)
+
     chat = [{"role": "assistant", "content": summary}]
     return image, chat, chat, audio, timings, format_timings(timings)
 
@@ -606,6 +691,8 @@ def answer_question(
     chat: list[dict],
     language: str,
     timings: dict | None = None,
+    kind: str = "typed",
+    session: str | None = None,
 ) -> tuple:
     """Answer a question about the current poster and speak the answer.
 
@@ -615,6 +702,8 @@ def answer_question(
         chat: Messages shown so far.
         language: Visitor's language.
         timings: Steps already timed for this question, such as Whisper.
+        kind: How the question was asked, "voice" or "typed".
+        session: Visitor's Gradio session, for the Live tab.
 
     Returns:
         The updated chat for state and display, the spoken answer, the step
@@ -637,6 +726,16 @@ def answer_question(
     with stopwatch(timings, "Kokoro"):
         audio = MODELS.speak(reply, language)
 
+    # Count it for the Runpod Live tab
+    METRICS.record_answer(
+        session,
+        language,
+        kind,
+        question,
+        sum(timings.values()),
+    )
+    METRICS.record_trace(session, kind, timings)
+
     chat = chat + [
         {"role": "user", "content": question},
         {"role": "assistant", "content": reply},
@@ -649,6 +748,7 @@ def ask_by_voice(
     image: Image.Image | None,
     chat: list[dict],
     language: str,
+    request: gr.Request | None = None,
 ) -> tuple:
     """Transcribe a spoken question, answer it, and reset the mic.
 
@@ -657,16 +757,27 @@ def ask_by_voice(
         image: Current poster image.
         chat: Messages shown so far.
         language: Visitor's language.
+        request: Gradio request, for counting visitors.
 
     Returns:
         The outputs of answer_question, then None to clear the mic.
     """
+    # Empty timings tell show_evidence there is nothing new to ground
     if audio_path is None:
-        return chat, chat, gr.update(), gr.update(), gr.update(), None
+        return chat, chat, gr.update(), {}, gr.update(), None
     timings = {}
     with stopwatch(timings, "Whisper"):
         question = MODELS.transcribe(audio_path, language)
-    return *answer_question(question, image, chat, language, timings), None
+    answer = answer_question(
+        question,
+        image,
+        chat,
+        language,
+        timings,
+        kind="voice",
+        session=session_of(request),
+    )
+    return *answer, None
 
 
 def ask_by_text(
@@ -674,6 +785,7 @@ def ask_by_text(
     image: Image.Image | None,
     chat: list[dict],
     language: str,
+    request: gr.Request | None = None,
 ) -> tuple:
     """Answer a typed question and clear the text box.
 
@@ -682,17 +794,27 @@ def ask_by_text(
         image: Current poster image.
         chat: Messages shown so far.
         language: Visitor's language.
+        request: Gradio request, for counting visitors.
 
     Returns:
         The outputs of answer_question, then "" to clear the text box.
     """
-    return *answer_question(question, image, chat, language), ""
+    answer = answer_question(
+        question,
+        image,
+        chat,
+        language,
+        kind="typed",
+        session=session_of(request),
+    )
+    return *answer, ""
 
 
 def show_evidence(
     image: Image.Image | None,
     chat: list[dict],
     timings: dict,
+    request: gr.Request | None = None,
 ) -> tuple:
     """Spotlight the part of the poster that backs up the latest answer.
 
@@ -703,6 +825,7 @@ def show_evidence(
         image: Current poster image.
         chat: Messages shown so far; the last one is the answer to ground.
         timings: Step timings for the current answer.
+        request: Gradio request, for the Live tab's latest-request trace.
 
     Returns:
         The evidence image update, the step timings, and the readout.
@@ -710,6 +833,10 @@ def show_evidence(
     if image is None or not chat:
         evidence = gr.update(value=None, label=EVIDENCE_LABEL)
         return evidence, timings, format_timings(timings)
+
+    # Nothing new was said (a nudge), so keep the current evidence
+    if "Qwen2.5-VL" not in timings:
+        return gr.update(), timings, format_timings(timings)
 
     timings = dict(timings)
     with stopwatch(timings, "Grounding"):
@@ -723,123 +850,467 @@ def show_evidence(
             value=highlight_region(image, box),
             label=f"🔍 Evidence: {label}",
         )
+
+    # Count the citation and extend the latest request's trace
+    METRICS.record_grounding(
+        found[1] if found else None,
+        timings["Grounding"],
+    )
+    METRICS.record_trace(session_of(request), None, timings)
     return evidence, timings, format_timings(timings)
 
 
+def public_url(port: int) -> str:
+    """Find the link visitors should open, for the Live tab's QR code.
+
+    Args:
+        port: Port the app listens on.
+
+    Returns:
+        The pod's Runpod proxy URL, else PUBLIC_URL, else "".
+    """
+    if os.environ.get("RUNPOD_POD_ID"):
+        return runpod_utils.proxy_url(os.environ["RUNPOD_POD_ID"], port)
+    return os.environ.get("PUBLIC_URL", "")
+
+
+def refresh_dashboard() -> tuple:
+    """Redraw the Runpod Live tab from the latest telemetry.
+
+    Returns:
+        The HTML above the chart, the chart's rows, and the HTML below it.
+    """
+    return dashboard.render_live(
+        GPU.snapshot(),
+        METRICS.snapshot(),
+        POD.snapshot(),
+        flags=FLAGS,
+        show_questions=MONITORING["show_questions"],
+        public_url=PUBLIC_URL,
+    )
+
+
+def refresh_stat_line() -> str:
+    """Write the one-line live stat for the phone page.
+
+    Returns:
+        The stat line as Markdown.
+    """
+    return dashboard.stat_line(
+        GPU.snapshot(),
+        METRICS.snapshot(),
+        POD.snapshot(),
+    )
+
+
+def open_page(view: str, request: gr.Request | None = None) -> tuple:
+    """Count the visitor, or jump to the Live tab for /?view=live.
+
+    Args:
+        view: The page's ?view= query parameter, read in the browser.
+        request: Gradio request, for counting visitors.
+
+    Returns:
+        The stat line, the tabs update and the refresh timer update.
+    """
+    if view == "live":
+        tabs, timer = gr.Tabs(selected="live"), gr.Timer(active=True)
+    else:
+        METRICS.record_visit(session_of(request))
+        tabs, timer = gr.update(), gr.update()
+    return refresh_stat_line(), tabs, timer
+
+
+def open_live_tab() -> tuple:
+    """Start refreshing the Live tab and draw it right away.
+
+    Returns:
+        The timer update, then the outputs of refresh_dashboard.
+    """
+    return gr.Timer(active=True), *refresh_dashboard()
+
+
+def close_live_tab() -> gr.Timer:
+    """Stop refreshing the Live tab while it is hidden.
+
+    Returns:
+        The timer update.
+    """
+    return gr.Timer(active=False)
+
+
 CSS = """
-.gradio-container { max-width: 560px !important; margin: auto !important; }
+.gradio-container, .gradio-container .app {
+  width: 100% !important; max-width: 1280px !important; margin: auto !important;
+}
 #title { text-align: center; }
 #hud { text-align: center; font-size: 0.9em; opacity: 0.85; }
 footer { display: none !important; }
+.status {
+  display: flex; align-items: center; gap: 10px; padding: 12px 16px;
+  border-radius: 12px; font-weight: 600; font-size: 1.02em;
+}
+.status.busy { background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; }
+.status.idle { background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; }
+.spinner {
+  width: 16px; height: 16px; flex: none; border-radius: 50%;
+  border: 3px solid #c7d2fe; border-top-color: #4f46e5;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+#mic { border: 2px dashed #a5b4fc !important; border-radius: 12px; }
+""" + dashboard.CSS
+
+# Reads ?view=live in the browser, so the booth screen opens on the Live tab
+READ_VIEW_PARAM = (
+    "() => new URLSearchParams(window.location.search).get('view') || ''"
+)
+
+# Always open in light mode, whatever the visitor's system theme is
+FORCE_LIGHT = """
+() => {
+  const url = new URL(window.location);
+  if (url.searchParams.get('__theme') !== 'light') {
+    url.searchParams.set('__theme', 'light');
+    window.location.replace(url.href);
+  }
+}
 """
+
+# Real NeurIPS 2023 posters visitors can tap instead of taking a photo
+EXAMPLES_DIR = Path(__file__).parent / "examples"
+EXAMPLE_POSTERS = sorted(str(path) for path in EXAMPLES_DIR.glob("*.jpg"))
+EXAMPLE_QUESTIONS = [
+    "What's the main result?",
+    "Explain the method like I'm new to the field.",
+    "What are the limitations?",
+]
+
+
+def status_html(text: str, busy: bool = True) -> str:
+    """Render the status pill that says what the app is doing.
+
+    Args:
+        text: What is happening right now.
+        busy: Whether to show the spinner.
+
+    Returns:
+        HTML for the status component.
+    """
+    spinner = '<span class="spinner"></span>' if busy else ""
+    state = "busy" if busy else "idle"
+    return f'<div class="status {state}">{spinner}{text}</div>'
+
+
+def status_step(text: str, busy: bool = True) -> Callable[[], str]:
+    """Make an instant event step that only updates the status pill.
+
+    Args:
+        text: Status message to show.
+        busy: Whether to show the spinner.
+
+    Returns:
+        A no-argument handler returning the status HTML.
+    """
+    return lambda: status_html(text, busy)
+
+
+def build_talk_tab() -> dict:
+    """Lay out the Talk page: poster on the left, conversation on the right.
+
+    The two columns stack on a phone.
+
+    Returns:
+        The components the events need, by name.
+    """
+    languages = list(MODELS.languages)
+    ui = {
+        "poster": gr.State(None),
+        "chat": gr.State([]),
+        "timings": gr.State({}),
+    }
+
+    gr.Markdown(f"# 🗣️ {APP['title']}\n{APP['tagline']}", elem_id="title")
+    ui["stat"] = gr.Markdown(elem_id="live-line")
+
+    with gr.Row(equal_height=False):
+        # Left: language, the poster, examples and the evidence
+        with gr.Column(scale=5, min_width=320):
+            ui["language"] = gr.Radio(
+                languages,
+                value=languages[0],
+                label="🌍 Your language",
+            )
+            ui["photo"] = gr.Image(
+                label="📸 Snap or upload a poster",
+                sources=["upload", "webcam"],
+                type="pil",
+                height=380,
+            )
+            if EXAMPLE_POSTERS:
+                gr.Examples(
+                    examples=[[path] for path in EXAMPLE_POSTERS],
+                    inputs=[ui["photo"]],
+                    label="No poster handy? Tap a real NeurIPS 2023 poster",
+                )
+            with gr.Accordion(
+                "🔍 Where the poster says it (tap to reveal)",
+                open=False,
+                visible=APP["grounding"],
+            ):
+                ui["evidence"] = gr.Image(
+                    label=EVIDENCE_LABEL,
+                    interactive=False,
+                    height=380,
+                )
+
+        # Right: what the app is doing, the answer, and the conversation
+        with gr.Column(scale=6, min_width=320):
+            ui["status"] = gr.HTML(
+                status_html("Snap or pick a poster to start", busy=False),
+            )
+            ui["voice"] = gr.Audio(
+                label="🔊 The poster says",
+                type="numpy",
+                autoplay=True,
+                interactive=False,
+            )
+            ui["transcript"] = gr.Chatbot(
+                label="Conversation",
+                type="messages",
+                height=340,
+                placeholder="The poster's summary and your questions "
+                "appear here.",
+            )
+            ui["hud"] = gr.Markdown(elem_id="hud")
+
+            # Ask by voice or by text
+            ui["mic"] = gr.Audio(
+                label="🎙️ Ask by voice: tap record, speak, tap stop",
+                sources=["microphone"],
+                type="filepath",
+                show_download_button=False,
+                editable=False,
+                waveform_options=gr.WaveformOptions(
+                    waveform_color="#a5b4fc",
+                    waveform_progress_color="#4f46e5",
+                    show_recording_waveform=True,
+                ),
+                elem_id="mic",
+            )
+            ui["typed"] = gr.Textbox(
+                label="⌨️ …or type your question",
+                placeholder="What's the main result?",
+                submit_btn=True,
+            )
+            gr.Examples(
+                examples=[[question] for question in EXAMPLE_QUESTIONS],
+                inputs=[ui["typed"]],
+                label="Try asking",
+            )
+
+    gr.Markdown(
+        "<small>Qwen2.5-VL-7B reads and points · Whisper large-v3-turbo "
+        "listens · Kokoro-82M speaks, all on Runpod. "
+        "No sound on iPhone? Turn off silent mode or tap play.</small>"
+    )
+    return ui
+
+
+def build_live_tab() -> dict:
+    """Lay out the Runpod Live dashboard: tiles, a GPU chart, more tiles.
+
+    Returns:
+        The components the events need, by name.
+    """
+    window = MONITORING["window_seconds"]
+    return {
+        "top": gr.HTML(padding=False),
+        "chart": gr.LinePlot(
+            x="seconds",
+            y="percent",
+            color="metric",
+            color_map=dashboard.CHART_COLORS,
+            x_lim=[-window, 0],
+            y_lim=[0, 100],
+            x_title="seconds ago",
+            y_title="% of capacity",
+            height=260,
+            show_label=False,
+        ),
+        "bottom": gr.HTML(padding=False),
+    }
 
 
 def build_interface() -> gr.Blocks:
-    """Lay out the mobile page: pick a language, snap, listen, see, ask.
+    """Put the Talk tab and the Runpod Live tab together and wire events.
 
     Returns:
         The Gradio app, ready to launch.
     """
-    languages = list(MODELS.languages)
     with gr.Blocks(
         title=APP["title"],
         css=CSS,
-        theme=gr.themes.Soft(),
+        theme=gr.themes.Soft(primary_hue="indigo"),
+        js=FORCE_LIGHT,
     ) as demo:
-        poster = gr.State(None)
-        chat = gr.State([])
-        timings = gr.State({})
+        view = gr.Textbox(visible=False)
+        timer = gr.Timer(MONITORING["refresh_seconds"], active=False)
+        with gr.Tabs(elem_id="tabs") as tabs:
+            with gr.Tab("🗣️ Talk", id="talk") as talk_tab:
+                ui = build_talk_tab()
+            with gr.Tab("📡 Runpod Live", id="live") as live_tab:
+                live = build_live_tab()
 
-        gr.Markdown(f"# 🗣️ {APP['title']}\n{APP['tagline']}", elem_id="title")
-        language = gr.Radio(
-            languages,
-            value=languages[0],
-            label="🌍 Your language",
-        )
+        # GPU work shares one queue and hides Gradio's per-component
+        # spinners; the status pill says what is happening instead
+        gpu = {
+            "concurrency_id": "gpu",
+            "concurrency_limit": 1,
+            "show_progress": "hidden",
+        }
+        quiet = {
+            "show_progress": "hidden",
+            "show_api": False,
+            "concurrency_limit": None,
+        }
+        status = ui["status"]
 
-        # Step 1: snap the poster, hear it, and see the evidence
-        photo = gr.Image(
-            label="1 · Snap a poster",
-            sources=["upload", "webcam"],
-            type="pil",
-            height=300,
+        # Each event first shows its status, then does the GPU work
+        ui["mic"].start_recording(
+            status_step("🎙️ Listening… tap stop when you're done"),
+            outputs=status,
+            **quiet,
         )
-        voice = gr.Audio(
-            label="🔊 The poster says",
-            type="numpy",
-            autoplay=True,
-            interactive=False,
+        snap = ui["photo"].change(
+            status_step("📖 Reading the poster with Qwen2.5-VL…"),
+            outputs=status,
+            **quiet,
         )
-        evidence = gr.Image(
-            label=EVIDENCE_LABEL,
-            interactive=False,
-            height=300,
-            visible=APP["grounding"],
+        voice = ui["mic"].stop_recording(
+            status_step("🎧 Transcribing with Whisper, then thinking…"),
+            outputs=status,
+            **quiet,
         )
-        hud = gr.Markdown(elem_id="hud")
-
-        # Step 2: ask follow-up questions by voice or text
-        mic = gr.Audio(
-            label="2 · Ask a question: tap record, speak, tap stop",
-            sources=["microphone"],
-            type="filepath",
+        typed = ui["typed"].submit(
+            status_step("🧠 Thinking about your question…"),
+            outputs=status,
+            **quiet,
         )
-        typed = gr.Textbox(
-            label="…or type it (handy on a loud floor)",
-            placeholder="What's the main result?",
-            submit_btn=True,
-        )
-        transcript = gr.Chatbot(
-            label="Conversation",
-            type="messages",
-            height=320,
-        )
-
-        gr.Markdown(
-            "<small>Qwen2.5-VL-7B reads and points · Whisper large-v3-turbo "
-            "listens · Kokoro-82M speaks, all on Runpod.<br>"
-            "No sound on iPhone? Turn off silent mode or tap play.</small>"
-        )
-
-        # Wire the events; all GPU work shares one queue
-        gpu = {"concurrency_id": "gpu", "concurrency_limit": 1}
         events = [
-            photo.change(
+            snap.then(
                 explain_poster,
-                inputs=[photo, language],
-                outputs=[poster, chat, transcript, voice, timings, hud],
+                inputs=[ui["photo"], ui["language"]],
+                outputs=[
+                    ui["poster"],
+                    ui["chat"],
+                    ui["transcript"],
+                    ui["voice"],
+                    ui["timings"],
+                    ui["hud"],
+                ],
                 **gpu,
             ),
-            mic.stop_recording(
+            voice.then(
                 ask_by_voice,
-                inputs=[mic, poster, chat, language],
-                outputs=[chat, transcript, voice, timings, hud, mic],
+                inputs=[ui["mic"], ui["poster"], ui["chat"], ui["language"]],
+                outputs=[
+                    ui["chat"],
+                    ui["transcript"],
+                    ui["voice"],
+                    ui["timings"],
+                    ui["hud"],
+                    ui["mic"],
+                ],
                 **gpu,
             ),
-            typed.submit(
+            typed.then(
                 ask_by_text,
-                inputs=[typed, poster, chat, language],
-                outputs=[chat, transcript, voice, timings, hud, typed],
+                inputs=[ui["typed"], ui["poster"], ui["chat"], ui["language"]],
+                outputs=[
+                    ui["chat"],
+                    ui["transcript"],
+                    ui["voice"],
+                    ui["timings"],
+                    ui["hud"],
+                    ui["typed"],
+                ],
                 **gpu,
             ),
         ]
 
-        # Then point at the evidence for whatever was just said
-        if APP["grounding"]:
-            for event in events:
-                event.then(
+        # Then point at the evidence, say we're done, update the stat line
+        for event in events:
+            if APP["grounding"]:
+                event = event.then(
+                    status_step("📍 Finding the evidence on the poster…"),
+                    outputs=status,
+                    **quiet,
+                ).then(
                     show_evidence,
-                    inputs=[poster, chat, timings],
-                    outputs=[evidence, timings, hud],
+                    inputs=[ui["poster"], ui["chat"], ui["timings"]],
+                    outputs=[ui["evidence"], ui["timings"], ui["hud"]],
                     **gpu,
                 )
+            event.then(
+                status_step(
+                    "✅ Your turn: ask a follow-up by voice or text",
+                    busy=False,
+                ),
+                outputs=status,
+                **quiet,
+            ).then(refresh_stat_line, outputs=ui["stat"], **quiet)
+
+        # Runpod Live: redraw on a timer, only while the tab is open
+        dashboard_outputs = [live["top"], live["chart"], live["bottom"]]
+        timer.tick(
+            refresh_dashboard,
+            outputs=dashboard_outputs,
+            api_name="refresh_dashboard",
+            show_progress="hidden",
+            concurrency_limit=None,
+        )
+        live_tab.select(
+            open_live_tab,
+            outputs=[timer, *dashboard_outputs],
+            **quiet,
+        )
+        talk_tab.select(close_live_tab, outputs=timer, **quiet)
+
+        # On page load: count the visitor, or open the Live tab directly
+        demo.load(
+            open_page,
+            inputs=view,
+            outputs=[ui["stat"], tabs, timer],
+            js=READ_VIEW_PARAM,
+            **quiet,
+        ).then(refresh_dashboard, outputs=dashboard_outputs, **quiet)
     return demo
 
 
 if __name__ == "__main__":
+    port = int(os.environ.get("PORT", APP["port"]))
+    PUBLIC_URL = public_url(port)
+
+    # Start watching the GPU first, so the chart catches the models loading
+    GPU = telemetry.GpuSampler(
+        sample_seconds=MONITORING["sample_seconds"],
+        window_seconds=MONITORING["window_seconds"],
+        simulate=MOCK,
+        is_busy=METRICS.is_busy,
+    ).start()
+    POD = telemetry.PodWatcher(
+        fallback_cost_per_hr=MONITORING["fallback_cost_per_hr"],
+        cost_refresh_seconds=MONITORING["cost_refresh_seconds"],
+        serverless_refresh_seconds=MONITORING["serverless_refresh_seconds"],
+        endpoint_id=VLM_ENDPOINT_ID,
+        api_key=RUNPOD_API_KEY,
+    ).start()
+
     MODELS = MockModels() if MOCK else PosterModels()
     HARDWARE = runpod_utils.describe_hardware(MODELS.gpu_name)
     build_interface().queue().launch(
         server_name="0.0.0.0",
-        server_port=int(os.environ.get("PORT", APP["port"])),
+        server_port=port,
+        allowed_paths=[str(EXAMPLES_DIR)],
     )

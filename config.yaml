@@ -12,6 +12,18 @@ app:
   max_exchanges: 4          # past Q&A pairs the model remembers
   grounding: true           # visual citations; set false to skip that step
   serverless_timeout: 30    # seconds before falling back to the pod GPU
+  # The "📡 Runpod Live" tab: open /?view=live fullscreen on the booth screen
+  monitoring:
+    refresh_seconds: 2        # how often the Live tab redraws while open
+    sample_seconds: 1         # how often nvidia-smi is read
+    window_seconds: 300       # chart history: the last five minutes
+    # $/hr to show when the Runpod API can't tell the pod its own price
+    # (L40S on Secure Cloud; the tab labels it as an estimate)
+    fallback_cost_per_hr: 0.86
+    cost_refresh_seconds: 600
+    serverless_refresh_seconds: 15
+    feed_size: 8              # recent events in the live feed
+    show_questions: true      # print visitors' questions in the live feed
 
 models:
   vision:                   # reads, answers and grounds (arXiv:2502.13923)
@@ -27,25 +39,28 @@ models:
     id: hexgrad/Kokoro-82M
     speed: 1.0
 
-# Visitor's language: name for Whisper and Qwen, Kokoro language code and voice.
+# Visitor's language: name for Whisper and Qwen, Kokoro language code and
+# voice, and the flag the Runpod Live tab shows.
 # The first entry is the default. A language whose voice fails to load is
 # skipped at startup instead of crashing the app.
 languages:
-  English:   {name: English,    kokoro: a, voice: af_heart}
-  Español:   {name: Spanish,    kokoro: e, voice: ef_dora}
-  Français:  {name: French,     kokoro: f, voice: ff_siwis}
-  Italiano:  {name: Italian,    kokoro: i, voice: if_sara}
-  Português: {name: Portuguese, kokoro: p, voice: pf_dora}
-  हिन्दी:      {name: Hindi,      kokoro: h, voice: hf_alpha}
-  中文:       {name: Chinese,    kokoro: z, voice: zf_xiaobei}
+  English:   {name: English,    kokoro: a, voice: af_heart,   flag: 🇬🇧}
+  Español:   {name: Spanish,    kokoro: e, voice: ef_dora,    flag: 🇪🇸}
+  Français:  {name: French,     kokoro: f, voice: ff_siwis,   flag: 🇫🇷}
+  Italiano:  {name: Italian,    kokoro: i, voice: if_sara,    flag: 🇮🇹}
+  Português: {name: Portuguese, kokoro: p, voice: pf_dora,    flag: 🇧🇷}
+  हिन्दी:      {name: Hindi,      kokoro: h, voice: hf_alpha,   flag: 🇮🇳}
+  中文:       {name: Chinese,    kokoro: z, voice: zf_xiaobei, flag: 🇨🇳}
 
 prompts:
   system: >-
     You are the voice of a research poster at NeurIPS. You can see a photo of
     the poster. Talk like the author explaining it to a visitor at the booth:
     warm, clear, plain spoken language. Your words are read aloud, so never
-    use markdown, bullet points, LaTeX, URLs or citations. Say symbols and
-    numbers the way a person would say them. Always reply in {language}.
+    use markdown, bullet points, LaTeX, formulas, URLs or citations. Describe
+    any equation in plain words instead of writing it. Say symbols and
+    numbers the way a person would say them. Always reply in {language},
+    using only {language} words and script.
   summary: >-
     In about 80 words, tell me what this paper does, how it works, and why it
     matters. Start with the title. If this is not a poster or the text is

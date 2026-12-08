@@ -4,8 +4,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
 
+# SSH sessions don't see the env Runpod injects (RUNPOD_POD_ID, RUNPOD_DC_ID,
+# the pod's own RUNPOD_API_KEY); load it so the Runpod Live tab can use it
+if [ -f /etc/rp_environment ]; then
+  set +u
+  . /etc/rp_environment
+  set -u
+fi
+
 bash scripts/stop.sh > /dev/null
-nohup python app.py > app.log 2>&1 &
+nohup python app.py > app.log 2>&1 < /dev/null &
 echo $! > app.pid
 
 port=$(python -c "import yaml; print(yaml.safe_load(open('config.yaml'))['app']['port'])")
