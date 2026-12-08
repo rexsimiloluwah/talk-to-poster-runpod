@@ -1,0 +1,90 @@
+# Talk to this Poster: every setting in one place.
+# app.py reads the app, models, languages and prompts sections.
+# runpod_utils.py reads the runpod section to deploy the pod and endpoint.
+
+app:
+  title: Talk to this Poster
+  tagline: Snap any poster. It explains itself out loud, answers your questions in your language, and shows you where on the poster each answer comes from.
+  port: 7860
+  # Qwen2.5-VL spends one token per 28x28 patch: 2560 patches is about
+  # 2 megapixels, enough for headings, figure labels and table numbers
+  max_pixels: 2007040
+  max_exchanges: 4          # past Q&A pairs the model remembers
+  grounding: true           # visual citations; set false to skip that step
+  serverless_timeout: 30    # seconds before falling back to the pod GPU
+
+models:
+  vision:                   # reads, answers and grounds (arXiv:2502.13923)
+    id: Qwen/Qwen2.5-VL-7B-Instruct
+    dtype: bfloat16
+    summary_max_tokens: 220
+    answer_max_tokens: 160
+    grounding_max_tokens: 80
+  speech_to_text:           # listens (arXiv:2212.04356)
+    id: openai/whisper-large-v3-turbo
+    dtype: float16
+  text_to_speech:           # speaks; StyleTTS 2 lineage (arXiv:2306.07691)
+    id: hexgrad/Kokoro-82M
+    speed: 1.0
+
+# Visitor's language: name for Whisper and Qwen, Kokoro language code and voice.
+# The first entry is the default. A language whose voice fails to load is
+# skipped at startup instead of crashing the app.
+languages:
+  English:   {name: English,    kokoro: a, voice: af_heart}
+  Español:   {name: Spanish,    kokoro: e, voice: ef_dora}
+  Français:  {name: French,     kokoro: f, voice: ff_siwis}
+  Italiano:  {name: Italian,    kokoro: i, voice: if_sara}
+  Português: {name: Portuguese, kokoro: p, voice: pf_dora}
+  हिन्दी:      {name: Hindi,      kokoro: h, voice: hf_alpha}
+  中文:       {name: Chinese,    kokoro: z, voice: zf_xiaobei}
+
+prompts:
+  system: >-
+    You are the voice of a research poster at NeurIPS. You can see a photo of
+    the poster. Talk like the author explaining it to a visitor at the booth:
+    warm, clear, plain spoken language. Your words are read aloud, so never
+    use markdown, bullet points, LaTeX, URLs or citations. Say symbols and
+    numbers the way a person would say them. Always reply in {language}.
+  summary: >-
+    In about 80 words, tell me what this paper does, how it works, and why it
+    matters. Start with the title. If this is not a poster or the text is
+    unreadable, say so in one sentence and ask me to retake the photo.
+  question_suffix: >-
+    Answer in two to four short sentences, using what is on the poster. If the
+    poster does not say, tell me so, then give your best guess and say that it
+    is a guess.
+  grounding: >-
+    Here is a statement about this poster: "{claim}" Find the one region of
+    the poster (a figure, table, equation or block of text) that best supports
+    it. Output its bounding box in JSON format, like
+    [{"bbox_2d": [x1, y1, x2, y2], "label": "short name of the region"}].
+
+runpod:
+  pod:
+    name: talk-to-this-poster
+    # Any Runpod PyTorch image works; the app installs the rest
+    image: runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
+    gpu_types: [NVIDIA L40S, NVIDIA A40, NVIDIA RTX A6000, NVIDIA L40]
+    cloud_type: ALL
+    container_disk_gb: 40
+    volume_gb: 60           # mounted at /workspace; caches the 18 GB of models
+    ports: 7860/http,8888/http,22/tcp
+    # Public repo the pod clones on boot
+    repo_url: https://github.com/rexsimiloluwah/talk-to-poster-runpod.git
+
+  serverless:
+    name: poster-vision-vllm
+    # Official vLLM worker. Use the newest tag from
+    # https://github.com/runpod-workers/worker-vllm/releases
+    image: runpod/worker-v1-vllm:v2.7.0stable-cuda12.1.0
+    gpu_ids: ADA_48_PRO,AMPERE_48
+    container_disk_gb: 40
+    workers_min: 1          # one warm worker while judging: no cold starts
+    workers_max: 2
+    idle_timeout: 120
+    flashboot: true
+    env:
+      MODEL_NAME: Qwen/Qwen2.5-VL-7B-Instruct
+      MAX_MODEL_LEN: "16384"
+      GPU_MEMORY_UTILIZATION: "0.90"

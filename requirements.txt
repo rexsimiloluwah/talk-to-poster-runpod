@@ -1,0 +1,10 @@
+# On the pod. torch comes with the Runpod PyTorch template.
+gradio>=5.20,<6
+transformers>=4.51,<5
+accelerate>=1.0
+kokoro>=0.9.4
+soundfile
+httpx
+pillow
+numpy
+pyyaml

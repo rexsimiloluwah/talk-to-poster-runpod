@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+*.log
+app.pid
+hf_cache/
+qr.png
+.venv/
+venv/
+.gauntlet/

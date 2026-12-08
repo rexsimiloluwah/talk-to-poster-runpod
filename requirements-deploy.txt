@@ -1,0 +1,6 @@
+# On your laptop, for runpod_utils.py.
+runpod>=2.0
+pyyaml
+httpx
+pillow
+qrcode[pil]
